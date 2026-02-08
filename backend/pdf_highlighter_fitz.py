@@ -54,16 +54,22 @@ class PDFHighlighterFitz:
                 if rect is None:
                     continue
 
-                highlight = page.add_highlight_annot(rect)
-                highlight.set_colors(stroke=color)
-                highlight.set_info(
-                    title=f"맞춤법 검사기",
-                    content=f"틀림: {annotation.get('wrong', '')}\n"
-                            f"올바름: {annotation.get('correct', '')}\n\n"
-                            f"{annotation.get('help', '')}"
-                )
-                highlight.update()
-                total_highlights += 1
+                try:
+                    highlight = page.add_highlight_annot(rect)
+                    highlight.set_colors(stroke=color)
+                    highlight.set_info(
+                        title=f"맞춤법 검사기",
+                        content=f"틀림: {annotation.get('wrong', '')}\n"
+                                f"올바름: {annotation.get('correct', '')}\n\n"
+                                f"{annotation.get('help', '')}"
+                    )
+                    highlight.update()
+                    total_highlights += 1
+                except Exception as highlight_error:
+                    # Some PDFs can trigger MuPDF/quad errors on highlight creation.
+                    # We prefer returning a best-effort PDF (partial highlights) over a 5xx.
+                    print(f"하이라이트 추가 실패(무시): {highlight_error}")
+                    continue
 
             if text_positions:
                 self._write_text_layer(doc, text_positions)
