@@ -12,6 +12,7 @@ import math
 import os
 import statistics
 import time
+import threading
 from pathlib import Path
 
 from kev_checker import KevChecker, make_questions
@@ -65,13 +66,60 @@ def run(checker, texts, mode, repeats, concurrency, rate, fx):
         "logical_input_tokens_per_second": logical_tokens / elapsed,
         "questions_per_second": sum(row[3] for row in rows) / elapsed,
         "requests_per_second": len(rows) / elapsed,
-        "user_chars_per_second": scanned_chars / elapsed,
+        "batch_user_chars_per_second": scanned_chars / elapsed,
         "http_p50_ms": statistics.median(latencies), "http_p95_ms": percentile(latencies, .95),
         "model_p50_ms": statistics.median(model_latencies) if model_latencies else None,
         "model_p95_ms": percentile(model_latencies, .95) if model_latencies else None,
         "gpu_cost_usd_at_full_utilization": elapsed / 3600 * rate,
         "gpu_cost_krw_per_10k_chars_at_full_utilization": elapsed / 3600 * rate * fx / scanned_chars * 10000,
-        "note": "Logical API usage includes cached input; this is not physical GPU prefill throughput. Full utilization cost excludes idle, storage and transfer."
+        "note": "Logical API usage includes cached input; this is not physical GPU prefill throughput. This batch timing excludes candidate enumeration/merging; use end-to-end mode for production estimates. Full utilization cost excludes idle, storage and transfer."
+    }
+
+
+def run_end_to_end(checker, texts, repeats, concurrency, rate, fx):
+    lock = threading.Lock()
+    request_rows = []
+    original_request = checker.request
+
+    def instrumented_request(state, questions):
+        start = time.perf_counter()
+        result = original_request(state, questions)
+        usage = result.get("usage", {})
+        tokens = usage.get("input_tokens")
+        if not isinstance(tokens, int) or tokens < 0:
+            raise RuntimeError("Kev did not report valid input_tokens")
+        with lock:
+            request_rows.append((tokens, len(questions), time.perf_counter() - start))
+        return result
+
+    def check_document(text):
+        start = time.perf_counter()
+        edits = checker.check(text)
+        return (time.perf_counter() - start, len(text), len(edits))
+
+    checker.request = instrumented_request
+    started = time.perf_counter()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+            rows = list(pool.map(check_document, texts * repeats))
+    finally:
+        checker.request = original_request
+    elapsed = time.perf_counter() - started
+    chars = sum(r[1] for r in rows)
+    logical_tokens = sum(r[0] for r in request_rows)
+    latencies = [r[0] * 1000 for r in rows]
+    return {
+        "mode": "end-to-end-fixed-state",
+        "documents": len(rows), "requests": len(request_rows), "user_chars": chars,
+        "seconds": elapsed, "edits": sum(r[2] for r in rows),
+        "logical_input_tokens": logical_tokens,
+        "logical_input_tokens_per_second": logical_tokens / elapsed,
+        "questions_per_second": sum(r[1] for r in request_rows) / elapsed,
+        "user_chars_per_second": chars / elapsed,
+        "document_p50_ms": statistics.median(latencies),
+        "document_p95_ms": percentile(latencies, .95),
+        "gpu_cost_krw_per_10k_chars_at_full_utilization": elapsed / 3600 * rate * fx / chars * 10000,
+        "note": "Includes literal shard scanning, HTTP calls and edit merging; excludes provisioning/idle, and PDF processing. This is closed-set pilot coverage only."
     }
 
 
@@ -98,3 +146,4 @@ if __name__ == "__main__":
     for mode in ("unique-state", "fixed-state"):
         report = run(checker, texts, mode, args.repeats, args.concurrency, args.gpu_hour, args.fx)
         print(json.dumps(report, ensure_ascii=False))
+    print(json.dumps(run_end_to_end(checker, texts, args.repeats, args.concurrency, args.gpu_hour, args.fx), ensure_ascii=False))
