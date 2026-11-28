@@ -4,7 +4,7 @@
 한국어 맞춤법 검사 모듈
 바른(Bareun) API를 사용한 전문 맞춤법 검사
 """
-from bareun_checker import IntegratedBareunChecker
+import os
 from typing import List, Dict
 
 
@@ -12,7 +12,15 @@ class SpellChecker:
     """한국어 맞춤법 검사기 (바른 API)"""
 
     def __init__(self):
-        self.checker = IntegratedBareunChecker()
+        engine = os.getenv("SPELL_CHECK_ENGINE", "bareun").strip().lower()
+        if engine == "kev":
+            from kev_checker import KevChecker
+            self.checker = KevChecker.from_env()
+        elif engine == "bareun":
+            from bareun_checker import IntegratedBareunChecker
+            self.checker = IntegratedBareunChecker()
+        else:
+            raise ValueError("Unsupported SPELL_CHECK_ENGINE")
 
     def check(self, text: str, max_length: int = 500) -> List[Dict]:
         """
